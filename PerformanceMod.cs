@@ -29,7 +29,7 @@ namespace SeaPowerPerformance
     {
         // Seapower-Scripts.dll of Sea Power 0.9.3-261116
         private const string KnownBuild = "f8b0a944-adb6-4c08-bf6c-352196ebb729";
-        internal const string Version = "0.2.1";
+        internal const string Version = "0.2.2";
         private Harmony _harmony;
 
         private void Awake()
@@ -131,7 +131,9 @@ namespace SeaPowerPerformance
         private static Action<WeaponEntry> _refresh;                   // the game's own calculation
         private static readonly List<Batch> Batches = new List<Batch>();
         private static readonly HashSet<WeakReference<WeaponEntry>> Known = new HashSet<WeakReference<WeaponEntry>>();
-        private static int _errors, _pruneAt = 64;
+        private static FieldInfo _ship;                                // the ship a menu belongs to
+        private static int _errors, _inARow, _pruneAt = 64;
+        private static float _pausedUntil = -1f, _nextAt = -1f;
         private static List<IDisposable> _collecting;                  // only while the game builds the weapons of a ship
 
         // For the display and the log.
@@ -139,6 +141,16 @@ namespace SeaPowerPerformance
         public static int PanelsBuilt, PanelsClosed, Checks, ChecksEnded;
         public static double Milliseconds;
         public static int Runs, LastRefreshed;
+        public static bool Skipped;                                    // this time nothing had to be worked out yet
+
+        private static bool Paused { get { return UnityEngine.Time.unscaledTime < _pausedUntil; } }
+        public static string Status { get { return !Settings.Fix.Value ? "OFF" : Paused ? "PAUSED (error)" : "ON"; } }
+
+        // The menu itself is gone, or its ship is: sunk, landed, or part of a mission that has ended.
+        private static bool Alive(WeakReference<WeaponEntry> w, out WeaponEntry e)
+        {
+            return w.TryGetTarget(out e) && (_ship.GetValue(e) as UnityEngine.Object) != null;
+        }
 
         // Returns what is missing, or "".
         public static string Prepare()
@@ -152,6 +164,8 @@ namespace SeaPowerPerformance
             _refresh = (Action<WeaponEntry>)Delegate.CreateDelegate(typeof(Action<WeaponEntry>), one);
             if (AccessTools.DeclaredMethod(typeof(WeaponEntry), "RefreshTorpedoEntries") == null) return "WeaponEntry.RefreshTorpedoEntries";
             if (AccessTools.DeclaredMethod(typeof(ObjectEffectorsViewModel), "CreateWeaponsMenuItems") == null) return "ObjectEffectorsViewModel.CreateWeaponsMenuItems";
+            _ship = AccessTools.Field(typeof(WeaponEntry), "objectBase");
+            if (_ship == null) return "WeaponEntry.objectBase";
             if (PatchTickChecks.Find().Count == 0) return "the tick-mark checks of WeaponEntry";
             return "";
         }
@@ -190,7 +204,7 @@ namespace SeaPowerPerformance
             for (int i = Batches.Count - 1; i >= 0; i--)
             {
                 bool alive = Batches[i].Checks != null;
-                if (!alive) foreach (WeakReference<WeaponEntry> w in Batches[i].Entries) if (w.TryGetTarget(out e)) { alive = true; break; }
+                if (!alive) foreach (WeakReference<WeaponEntry> w in Batches[i].Entries) if (Alive(w, out e)) { alive = true; break; }
                 if (alive) continue;
                 foreach (WeakReference<WeaponEntry> w in Batches[i].Entries) Known.Remove(w);
                 Batches.RemoveAt(i);
@@ -199,30 +213,45 @@ namespace SeaPowerPerformance
         }
 
         // Ends the tick-mark checks of every menu that cannot be on the screen any more. Called a few times per second.
+        // Does not depend on the other half of the fix: an error there never stops this.
         public static void EndOldChecks()
         {
-            if (!Settings.Fix.Value || _errors >= 5 || Checks == 0) return;
-            try
+            if (!Settings.Fix.Value || Checks == 0) return;
+            ObjectEffectorsViewModel selected = null;
+            try { selected = Selected(); }
+            catch (Exception ex) { Failed(ex); }
+            for (int i = Batches.Count - 1; i >= 0; i--)
             {
-                ObjectEffectorsViewModel selected = Selected();
-                for (int i = Batches.Count - KeepNewest - 1; i >= 0; i--)
+                List<IDisposable> checks = Batches[i].Checks;
+                if (checks == null) continue;
+                if (!ShipGone(Batches[i]) && (i >= Batches.Count - KeepNewest
+                    || (selected != null && ReferenceEquals(Batches[i].Owner.Target, selected)))) continue;
+                Batches[i].Checks = null;
+                Checks -= checks.Count;
+                ChecksEnded += checks.Count;
+                foreach (IDisposable c in checks)
                 {
-                    List<IDisposable> checks = Batches[i].Checks;
-                    if (checks == null || (selected != null && ReferenceEquals(Batches[i].Owner.Target, selected))) continue;
-                    Batches[i].Checks = null;
-                    Checks -= checks.Count;
-                    ChecksEnded += checks.Count;
-                    foreach (IDisposable c in checks) c.Dispose();
+                    try { c.Dispose(); }
+                    catch (Exception ex) { Failed(ex); }
                 }
             }
-            catch (Exception ex) { Failed(ex); }
         }
 
+        // True only when it is certain: the menu still exists and its ship does not.
+        private static bool ShipGone(Batch b)
+        {
+            WeaponEntry e;
+            foreach (WeakReference<WeaponEntry> w in b.Entries)
+                if (w.TryGetTarget(out e)) return (_ship.GetValue(e) as UnityEngine.Object) == null;
+            return false;
+        }
+
+        // Only the first errors are written down in full, the log must not grow without end.
         private static void Failed(Exception ex)
         {
             _errors++;
-            PerfLog.Write("ERROR " + _errors + "/5: " + ex);
-            if (_errors >= 5) PerfLog.Write("Too many errors: the fix is off until the game is restarted.");
+            if (_errors <= 10) PerfLog.Write("ERROR " + _errors + ": " + ex);
+            else if (_errors % 100 == 0) PerfLog.Write("ERROR: " + _errors + " so far, the last one: " + ex.Message);
         }
 
         private static ObjectEffectorsViewModel Selected()
@@ -236,13 +265,20 @@ namespace SeaPowerPerformance
         // Instead of the game's own round through the whole list. False: let the game do it.
         public static bool RefreshUsed()
         {
-            if (_errors >= 5 || _all == null) return false;
+            Skipped = false;
+            if (_all == null) return false;
+            float now = UnityEngine.Time.unscaledTime;
+            bool use = Settings.Fix.Value && !Paused;
+            // The game asks four times per second of GAME time, with time compression up to every frame.
+            // Four to five times per second on the clock is enough for a menu.
+            if (use && now < _nextAt) { Skipped = true; return true; }
             try
             {
                 WeaponEntry e;
                 _all.RemoveAll(Gone);                                  // also with the fix off, so that "Known" stays right
-                if (!Settings.Fix.Value) return false;
+                if (!use) return false;
                 if (_all.Count == 0) return false;                     // the game stops its timer itself
+                _nextAt = now + 0.2f;
 
                 int done = 0;
                 int newest = Math.Max(0, Batches.Count - KeepNewest);
@@ -254,24 +290,33 @@ namespace SeaPowerPerformance
                         if (ReferenceEquals(Batches[i].Owner.Target, selected)) { done += Refresh(Batches[i]); break; }
 
                 // Menus that were built in another way are treated as the game does.
-                if (_all.Count > Known.Count || done == 0)
+                if (_all.Count > Known.Count)
                     for (int i = 0; i < _all.Count; i++)
-                        if (!Known.Contains(_all[i]) && _all[i].TryGetTarget(out e)) { _refresh(e); done++; }
+                        if (!Known.Contains(_all[i]) && Alive(_all[i], out e)) done += RefreshOne(e);
 
                 LastRefreshed = done;
+                _inARow = 0;
                 return true;
             }
             catch (Exception ex)
             {
+                // Let the game do it this time. If it keeps failing, wait half a minute and try again.
                 Failed(ex);
+                if (++_inARow >= 5)
+                {
+                    _inARow = 0;
+                    _pausedUntil = now + 30f;
+                    PerfLog.Write("Five errors in a row: the fix pauses for 30 seconds.");
+                }
                 return false;
             }
         }
 
+        // The same two reasons as in the game's own clean-up.
         private static bool Gone(WeakReference<WeaponEntry> w)
         {
             WeaponEntry e;
-            if (w.TryGetTarget(out e)) return false;
+            if (Alive(w, out e)) return false;
             Known.Remove(w);
             return true;
         }
@@ -281,8 +326,15 @@ namespace SeaPowerPerformance
             int n = 0;
             WeaponEntry e;
             foreach (WeakReference<WeaponEntry> w in b.Entries)
-                if (w.TryGetTarget(out e)) { _refresh(e); n++; }
+                if (Alive(w, out e)) n += RefreshOne(e);
             return n;
+        }
+
+        // One menu with a problem must not stop the others.
+        private static int RefreshOne(WeaponEntry e)
+        {
+            try { _refresh(e); return 1; }
+            catch (Exception ex) { Failed(ex); return 0; }
         }
     }
 
@@ -326,7 +378,7 @@ namespace SeaPowerPerformance
         private static void Postfix(long __state)
         {
             TorpedoMenus.Milliseconds += (Stopwatch.GetTimestamp() - __state) * 1000.0 / Stopwatch.Frequency;
-            TorpedoMenus.Runs++;
+            if (!TorpedoMenus.Skipped) TorpedoMenus.Runs++;
             if (!_ours) TorpedoMenus.LastRefreshed = TorpedoMenus.Count;
         }
     }
@@ -382,7 +434,7 @@ namespace SeaPowerPerformance
                 TorpedoMenus.Runs = 0;
                 _logMs += ms;
                 _logRuns += runs;
-                _text = "FPS " + N(_frames / _since) + "   |   fix " + (Settings.Fix.Value ? "ON" : "OFF")
+                _text = "FPS " + N(_frames / _since) + "   |   fix " + TorpedoMenus.Status
                     + "   |   torpedo menus " + TorpedoMenus.Count + ", worked out " + TorpedoMenus.LastRefreshed
                     + "   |   cost " + N(ms / _frames) + " ms per frame   |   tick checks " + TorpedoMenus.Checks;
                 _frames = 0;
@@ -390,7 +442,7 @@ namespace SeaPowerPerformance
             }
             if (_logSince >= 30f)
             {
-                PerfLog.Write("FPS " + N(_logFrames / _logSince) + " | fix " + (Settings.Fix.Value ? "ON" : "OFF")
+                PerfLog.Write("FPS " + N(_logFrames / _logSince) + " | fix " + TorpedoMenus.Status
                     + " | torpedo menus " + TorpedoMenus.Count + ", worked out " + TorpedoMenus.LastRefreshed
                     + " | cost " + N(_logMs / _logFrames) + " ms per frame, " + N(_logRuns == 0 ? 0 : _logMs / _logRuns) + " ms each time, " + _logRuns + " times"
                     + " | tick checks running " + TorpedoMenus.Checks + ", ended " + TorpedoMenus.ChecksEnded
